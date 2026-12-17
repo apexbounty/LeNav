@@ -1,0 +1,46 @@
+name: Publish LeNav container
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/container.yml']
+  workflow_dispatch:
+permissions:
+  contents: write # GitHub requires push access to see draft release assets
+  packages: write
+jobs:
+  publish:
+    if: github.repository == 'apexbounty/LeNav' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      IMAGE: ghcr.io/apexbounty/lenav:0.1.23-alpha
+      FILE: LeNav-v0.1.23-alpha-docker-amd64.tar
+    steps:
+      - name: Fetch verified archive from release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/releases"
+          id=$(gh api "$api" | jq -er --arg file "$FILE" '[.[] | select(.draft) | .assets[] | select(.name==$file) | .id] | if length==1 then .[0] else error("Expected one image") end')
+          gh api -H 'Accept: application/octet-stream' "$api/assets/$id" > "$FILE"
+          echo "40eddb61ba589bf8197a79a243addfb600a4a274b00bf39b9f94cf0606230ab9  $FILE" | sha256sum -c -
+      - name: Verify version, health and persistent volume
+        run: |
+          set -euo pipefail
+          docker load -i "$FILE"
+          docker run --rm "$IMAGE" lenav --version | grep -F '0.1.23-alpha'
+          docker run -d --name smoke --health-interval=2s -v smoke:/data -e LENAV_SETUP_HOST=example.org "$IMAGE"
+          trap 'docker logs smoke; docker rm -f smoke' EXIT
+          for i in {1..20}; do
+            if [ "$(docker inspect -f '{{.State.Health.Status}}' smoke)" = healthy ]; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Push versioned image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker logout ghcr.io
