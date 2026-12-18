@@ -125,12 +125,60 @@ def version(v):
 
 def fetch(source):
     if source.startswith('https://'):
-        with urllib.request.urlopen(source,timeout=40) as f:
-            require(f.url.startswith('https://'),tr('拒绝非 HTTPS 下载','HTTPS required'))
-            return f.read(LIMIT+1)
+        import http.client
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(source,timeout=40) as f:
+                    require(f.url.startswith('https://'),tr('拒绝非 HTTPS 下载','HTTPS required'))
+                    data=f.read(LIMIT+1)
+                    require(len(data)<=LIMIT,'Download too large')
+                    if f.length:
+                        raise OSError('Incomplete download')
+                    return data
+            except (OSError,http.client.HTTPException):
+                if attempt==2:
+                    raise
+                time.sleep(2**attempt)
     require(Path(source).is_file(),tr('请指定一个 ZIP 文件','Choose a ZIP file'))
     with open(source,'rb') as f:
         return f.read(LIMIT+1)
+
+def online(channel,tag):
+    base='https://api.github.com/repos/apexbounty/LeNav/releases'
+    if tag:
+        version(tag)
+        tag='v'+tag.lstrip('v')
+        releases=[json.loads(fetch(base+'/tags/'+tag))]
+    else:
+        releases=json.loads(fetch(base+'?per_page=100'))
+    choices=[]
+    for item in releases:
+        name=item.get('tag_name','')
+        if item.get('draft') or (tag and name!=tag):
+            continue
+        try:
+            order=version(name)
+        except ValueError:
+            continue
+        if channel=='stable' and (item.get('prerelease') or '-' in name):
+            continue
+        asset='LeNav-'+name+'-linux-amd64.zip'
+        if any(a.get('name')==asset for a in item.get('assets',[])):
+            choices.append((order,name,asset))
+    require(choices,tr('没有可用版本，请检查渠道或指定 --package','No matching release. Try --package'))
+    _,name,asset=max(choices)
+    print(tr('正在下载','Downloading'),name)
+    return 'https://github.com/apexbounty/LeNav/releases/download/'+name+'/'+asset,name
+
+def show_code():
+    code=subprocess.run(['runuser','-u','lenav','--','head','-c','128',DATA/'setup-code'],capture_output=True,timeout=4)
+    if code.returncode:
+        print(tr('无待用安装码。旧版本请在本机查看服务日志。','No pending setup code. For older builds check the local journal.'))
+        return False
+    value=code.stdout.decode().strip()
+    require(re.fullmatch('[a-zA-Z0-9_-]{6,120}',value),'Invalid setup code')
+    print(tr('安装码（请勿分享）','Private setup code'),value)
+    return True
 
 def ready(port):
     for _ in range(30):
@@ -145,7 +193,7 @@ def ready(port):
         time.sleep(.5)
     raise ValueError(tr('服务未通过登录页检查，请查看 journalctl -u lenav','Service startup failed. See journalctl -u lenav'))
 
-def update(source):
+def update(source,expected):
     require(DATA.is_dir() and not DATA.is_symlink() and BIN.is_file() and not BIN.is_symlink(),tr('数据或程序路径异常','Invalid data or program path'))
     require(UNIT.read_text()==SERVICE and CLI.resolve()==Path(__file__).resolve(),tr('只支持本助手创建的服务','Installer-managed service required'))
     port=int(re.search(r'LENAV_ADDR=127.0.0.1:(\d+)',ENV.read_text())[1])
@@ -156,6 +204,7 @@ def update(source):
         # Read the service-owned package without root file access.
         data=subprocess.check_output(['runuser','-u','lenav','--','head','-c',str(LIMIT+1),DATA/'updates/pending.zip'],timeout=30)
     info,binary=verify(data)
+    require(not expected or version(expected)==version(info["version"]),"Release mismatch")
     require(version(info['minimum'])<=version(current)<version(info['version']),tr('版本不兼容或无需升级','Incompatible or already up to date'))
     backup=APP/('backup-'+time.strftime('%Y%m%d-%H%M%S'))
     print(current,'→',info['version'],tr('停服后完整备份到','Backup directory'),backup)
@@ -198,6 +247,8 @@ def paint(text,code):
 
 def menu(installed):
     options = [('status','运行状态','Status'),('restart','重启服务','Restart'),('backup','完整备份','Backup'),('update','升级程序','Update'),('uninstall','卸载并保留数据','Uninstall and keep data')] if installed else [('install','自动选择端口安装','Install with automatic port'),('custom','自定义端口安装','Choose port')]
+    if installed:
+        options.extend([('online','在线升级','Online upgrade'),('code','查看安装码','Setup code'),('renew','重新生成安装码','Renew setup code'),('port','修改端口','Change port'),('password','重设密码','Reset password'),('logs','近期日志','Recent logs')])
     options.append(('check','重新检查环境','Check again'))
     while True:
         for i,(action,zh,en) in enumerate(options,1):
@@ -214,7 +265,48 @@ def menu(installed):
 
 def manage(action):
     require(not UNIT.is_symlink() and UNIT.read_text()==SERVICE and CLI.resolve()==Path(__file__).resolve() and not DATA.is_symlink() and not APP.is_symlink() and not CONF.is_symlink(),tr('仅管理本助手安装的服务','Only installer-managed services are supported'))
+    if action=='code':
+        return show_code()
+    if action=='logs':
+        for line in subprocess.check_output(['journalctl','-u','lenav','--no-pager','-n','40'],text=True).splitlines():
+            if not re.search('安装码|code|password|token|secret|setup',line,re.I):
+                print(line)
+        return
+    config=ENV.read_text()
+    port=int(re.search(r'LENAV_ADDR=127.0.0.1:(\d+)',config)[1])
+    if action=='renew':
+        if show_code() and input(tr('重启并换码？','Restart to renew?')+' [y/N] ').lower()=='y':
+            run('systemctl','restart','lenav')
+            ready(port)
+            show_code()
+        return
+    if action=='port':
+        new=port_for(int(input(tr('新端口','New port')+': ')))
+        if input(tr('需同步修改反向代理，继续？','Update proxy afterwards. Continue?')+' [y/N] ').lower()!='y':
+            return
+        try:
+            ENV.write_text(config.replace('127.0.0.1:'+str(port)+'\n','127.0.0.1:'+str(new)+'\n'))
+            run('systemctl','restart','lenav')
+            ready(new)
+        except BaseException:
+            ENV.write_text(config)
+            run('systemctl','restart','lenav')
+            raise
+        print('http://127.0.0.1:'+str(new))
+        return
+    if action=='password':
+        import getpass
+        require(sys.stdin.isatty(),'TTY required')
+        password=getpass.getpass(tr('新密码: ','New password: '))
+        require(12<=len(password)<=72 and len(password.encode())<=72 and password==getpass.getpass(tr('再次输入: ','Repeat: ')),'Invalid password or mismatch')
+        run('systemctl','stop','lenav')
+        try:
+            subprocess.run(['runuser','-u','lenav','-m','--',BIN,'set-password'],check=True,env={'PATH':os.environ['PATH'],'LENAV_ADMIN_PASSWORD':password,'LENAV_DATA_DIR':str(DATA)})
+        finally:
+            run('systemctl','start','lenav')
+        return ready(port)
     if action=='status':
+        print('http://127.0.0.1:'+str(port))
         return run('systemctl','--no-pager','status','lenav')
     if action=='restart':
         run('systemctl','restart','lenav')
@@ -253,10 +345,12 @@ def manage(action):
 def main():
     global EN
     parser=argparse.ArgumentParser()
-    parser.add_argument('action',choices=['install','update','status','restart','backup','uninstall'],nargs='?')
+    parser.add_argument('action',choices=['install','update','status','restart','backup','uninstall','online','logs','code','renew','port','password'],nargs='?')
     parser.add_argument('--check',action='store_true')
     parser.add_argument('--port',type=int)
     parser.add_argument('--package')
+    parser.add_argument('--channel',choices=['stable','preview'],default='preview')
+    parser.add_argument('--version')
     parser.add_argument('--lang',choices=['zh','en'],default='zh')
     args=parser.parse_args()
     EN=args.lang=='en'
@@ -273,18 +367,25 @@ def main():
         if args.action=='custom':
             args.port=int(input(tr('端口: ','Port: ')))
             args.action='install'
+    expected=None
+    if args.action=='online' or args.version or (not args.check and args.action=='install' and not args.package):
+        require(not args.package and (args.check or args.action in ('install','update','online')),'Invalid package options')
+        args.package,expected=online(args.channel,args.version)
+        if args.action=='online':
+            args.action='update'
     if args.check:
         if args.package:
             info,_=verify(fetch(args.package))
+            require(not expected or version(expected)==version(info['version']),'Release mismatch')
             print(paint(tr('签名与校验通过','Signature and checksum verified'),92),info['version'],info['platform'])
         print(tr('可用端口示例','Available port example'),port_for(args.port))
         return
     require(os.geteuid()==0,tr('请使用 sudo','Run with sudo'))
     os.umask(0o077)
-    if args.action in ('status','restart','backup','uninstall'):
+    if args.action in ('status','restart','backup','uninstall','logs','code','renew','port','password'):
         return manage(args.action)
     if args.action=='update':
-        return update(args.package or (input(tr('升级包路径或 HTTPS 地址（回车使用后台上传的包）: ','Package path or HTTPS URL (blank for staged update): ')).strip() if sys.stdin.isatty() and 'update' not in sys.argv[1:] else None))
+        return update(args.package or (input(tr('升级包路径或 HTTPS 地址（回车使用后台上传的包）: ','Package path or HTTPS URL (blank for staged update): ')).strip() if sys.stdin.isatty() and 'update' not in sys.argv[1:] else None),expected)
     for p in (APP,DATA,CONF,UNIT,CLI,Path('/etc/lenav.env')):
         require(not os.path.lexists(p),tr('已有路径，停止安装 ','Path already exists: ')+str(p))
     for db in ('passwd','group'):
@@ -293,7 +394,8 @@ def main():
     port=port_for(args.port)
     domain=input(tr('域名（留空仅本机初始化）: ','Domain (blank for local setup): ')).strip().lower()
     require(not domain or re.fullmatch(r'[a-z0-9][a-z0-9.-]{0,250}\.[a-z]{2,63}',domain),tr('域名格式错误','Invalid domain'))
-    info,binary=verify(fetch(args.package or input(tr('Linux ZIP 路径或 HTTPS 地址: ','Linux ZIP path or HTTPS URL: ')).strip()))
+    info,binary=verify(fetch(args.package))
+    require(not expected or version(expected)==version(info['version']),'Release mismatch')
     print(info['version'],tr('仅创建 lenav 用户、组和以下资源','Create the lenav user and group with these paths'),APP,DATA,CONF,UNIT,CLI,tr('端口','Port'),port)
     if input(paint(tr('确认安装？','Install?')+' [y/N] ',93)).lower()!='y':
         return
@@ -319,7 +421,7 @@ def main():
     print(paint(tr('服务已启动，反向代理目标','Running. Reverse proxy target'),92),paint('http://127.0.0.1:'+str(port),96))
     print(tr('配置 HTTPS，保留 Host，覆盖 X-Real-IP 和 X-Forwarded-Proto。','Use HTTPS. Preserve Host and overwrite X-Real-IP and X-Forwarded-Proto.'))
     print(('https://'+domain if domain else 'http://127.0.0.1:'+str(port))+'/admin/setup')
-    print(tr('在本机查看安装码，切勿分享日志：sudo journalctl -u lenav -n 15','Local setup code (keep private): sudo journalctl -u lenav -n 15'))
+    show_code()
 
 if __name__=='__main__':
     try:

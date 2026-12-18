@@ -1,0 +1,16 @@
+services:
+  lenav:
+    image: ghcr.io/apexbounty/lenav:0.1.25-alpha
+    platform: linux/amd64
+    ports:
+      - "127.0.0.1:${LENAV_PORT:-18653}:8080"
+    environment:
+      LENAV_STANDALONE: "0"
+      LENAV_MANAGED: docker
+      LENAV_SETUP_HOST: "${LENAV_DOMAIN:?Set LENAV_DOMAIN}"
+      LENAV_TRUSTED_PROXIES: "${LENAV_PROXY:?Set LENAV_PROXY to the trusted proxy IP}"
+    volumes:
+      - lenav_data:/data
+    restart: unless-stopped
+volumes:
+  lenav_data:
