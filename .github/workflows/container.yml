@@ -5,7 +5,7 @@ on:
     paths: ['.github/workflows/container.yml']
   workflow_dispatch:
 permissions:
-  contents: write # GitHub requires push access to see draft release assets
+  contents: read
   packages: write
 jobs:
   publish:
@@ -13,34 +13,30 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
-      IMAGE: ghcr.io/apexbounty/lenav:0.1.23-alpha
-      FILE: LeNav-v0.1.23-alpha-docker-amd64.tar
+      IMAGE: ghcr.io/apexbounty/lenav:0.1.25-alpha
+      FILE: LeNav-v0.1.25-alpha-docker-amd64.tar
     steps:
-      - name: Fetch verified archive from release draft
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Verify archive and image
         run: |
           set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/releases"
-          id=$(gh api "$api" | jq -er --arg file "$FILE" '[.[] | select(.draft) | .assets[] | select(.name==$file) | .id] | if length==1 then .[0] else error("Expected one image") end')
-          gh api -H 'Accept: application/octet-stream' "$api/assets/$id" > "$FILE"
-          echo "40eddb61ba589bf8197a79a243addfb600a4a274b00bf39b9f94cf0606230ab9  $FILE" | sha256sum -c -
-      - name: Verify version, health and persistent volume
-        run: |
-          set -euo pipefail
+          curl -fsSL --retry 3 -o "$FILE" "https://github.com/apexbounty/LeNav/releases/download/v0.1.25-alpha/$FILE"
+          echo "38d5e6fa2390eac1e6e3d9e683765f9bc82ee2859254f4d36918b085148fc677  $FILE" | sha256sum -c -
           docker load -i "$FILE"
-          docker run --rm "$IMAGE" lenav --version | grep -F '0.1.23-alpha'
+          docker run --rm "$IMAGE" lenav --version | grep -F '0.1.25-alpha'
           docker run -d --name smoke --health-interval=2s -v smoke:/data -e LENAV_SETUP_HOST=example.org "$IMAGE"
-          trap 'docker logs smoke; docker rm -f smoke' EXIT
+          trap 'docker rm -f smoke' EXIT
           for i in {1..20}; do
             if [ "$(docker inspect -f '{{.State.Health.Status}}' smoke)" = healthy ]; then exit 0; fi
             sleep 2
           done
           exit 1
-      - name: Push versioned image
+      - name: Publish test image
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
           docker push "$IMAGE"
-          docker logout ghcr.io
+          docker tag "$IMAGE" ghcr.io/apexbounty/lenav:latest
+          docker push ghcr.io/apexbounty/lenav:latest
